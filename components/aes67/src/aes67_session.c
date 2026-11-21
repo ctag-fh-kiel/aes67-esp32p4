@@ -72,6 +72,48 @@ static uint32_t generate_ssrc(uint8_t stream_id)
     return hash;
 }
 
+/* SDP origin (RFC 4566 o=): receivers such as Dante cache a session by
+ * id + origin address and only take it again when the version changes. A
+ * counter from 1 gave every boot the same ids, so a renamed or re-addressed
+ * stream looked like the old one. Instead:
+ *   id      = hash of MAC, slot and name: the same stream keeps its id across
+ *             restarts, another name gets another id;
+ *   version = hash of the SDP text with version 0: changes whenever the
+ *             content does (name, address, reference clock), stable otherwise. */
+static uint32_t fnv1a(uint32_t h, const void *data, size_t n)
+{
+    const uint8_t *p = data;
+    for (size_t i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static uint32_t positive31(uint32_t h)
+{
+    h &= 0x7FFFFFFFu;               /* some parsers read o= numbers as signed */
+    return h ? h : 1;
+}
+
+static uint32_t sdp_session_id(uint8_t slot, const char *name)
+{
+    uint8_t mac[6] = { 0 };
+    aes67_net_get_local_mac(mac);
+    uint32_t h = fnv1a(2166136261u, mac, sizeof(mac));
+    h = fnv1a(h, &slot, 1);
+    return positive31(fnv1a(h, name, strlen(name)));
+}
+
+/* buf: scratch for the SDP text. In place, no copy: the clock task that adds
+ * and refreshes sources has little stack to spare. */
+static uint32_t sdp_content_version(aes67_sdp_t *sdp, char *buf, size_t cap)
+{
+    sdp->session_version = 0;
+    const int n = aes67_sdp_generate(sdp, buf, cap);
+    return positive31(n > 0 ? fnv1a(2166136261u, buf, (size_t)n) : 1);
+}
+
 esp_err_t aes67_session_init(aes67_rtp_engine_handle_t rtp,
                              aes67_ptp_handle_t ptp,
                              aes67_sap_handle_t sap,
@@ -153,7 +195,7 @@ esp_err_t aes67_session_refresh_refclk(aes67_session_handle_t handle)
             !memcmp(sdp.ptp_grandmaster_id, src->sdp.ptp_grandmaster_id, 8)) {
             continue;                                   /* unchanged */
         }
-        sdp.session_version++;
+        sdp.session_version = sdp_content_version(&sdp, text, sizeof(text));
         int len = aes67_sdp_generate(&sdp, text, sizeof(text));
         if (len < 0) continue;
         uint32_t local_ip = 0;
@@ -262,8 +304,7 @@ esp_err_t aes67_session_add_source(aes67_session_handle_t handle,
     aes67_net_get_local_ip(&local_ip);
 
     strncpy(sdp.origin_username, "-", sizeof(sdp.origin_username) - 1);
-    sdp.session_id = mgr->session_id_counter++;
-    sdp.session_version = 1;
+    sdp.session_id = sdp_session_id((uint8_t)slot, name);
     sdp.origin_ip = local_ip;
 
     strncpy(sdp.session_name, name, sizeof(sdp.session_name) - 1);
@@ -296,6 +337,7 @@ esp_err_t aes67_session_add_source(aes67_session_handle_t handle,
 
     /* Generate SDP text into a temporary buffer */
     char sdp_text[AES67_SDP_MAX_LEN];
+    sdp.session_version = sdp_content_version(&sdp, sdp_text, sizeof(sdp_text));
     int sdp_len = aes67_sdp_generate(&sdp, sdp_text, sizeof(sdp_text));
     if (sdp_len < 0) {
         xSemaphoreGive(mgr->lock);
