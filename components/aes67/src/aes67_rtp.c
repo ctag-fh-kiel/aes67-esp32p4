@@ -57,6 +57,7 @@ struct aes67_rtp_stream {
     aes67_stream_dir_t direction;
     int tx_sock;
     struct sockaddr_in dest_addr;
+    char join_ip[16];           /* sinks: interface address of the multicast join, for the leave */
     uint16_t seq_num;
     uint32_t ssrc;
     uint32_t rtp_timestamp;     /* Running RTP timestamp, increments by samples_per_packet */
@@ -918,12 +919,20 @@ esp_err_t aes67_rtp_stream_add(aes67_rtp_engine_handle_t engine_handle,
         char mcast_str[16];
         aes67_net_u32_to_ip(config->dest_ip, mcast_str, sizeof(mcast_str));
         /* Join via socket (for legacy RX task) */
-        err = aes67_net_join_multicast(engine->rx_sock, mcast_str, NULL);
+        /* on the audio interface only: with INADDR_ANY lwIP joins on every interface
+         * (a Wi-Fi network would then get the stream too). No address yet: any, as before */
+        uint32_t local_ip = 0;
+        if (aes67_net_get_local_ip(&local_ip) != ESP_OK) {
+            local_ip = 0;
+        }
+        aes67_net_u32_to_ip(local_ip, s->join_ip, sizeof(s->join_ip));
+        err = aes67_net_join_multicast(engine->rx_sock, mcast_str, s->join_ip);
         /* Also join via lwIP IGMP for the raw PCB path */
         if (engine->raw_pcb) {
             ip4_addr_t mcast_ip;
             mcast_ip.addr = config->dest_ip;
-            igmp_joingroup(IP4_ADDR_ANY4, &mcast_ip);
+            ip4_addr_t if_ip = { .addr = local_ip };
+            igmp_joingroup(&if_ip, &mcast_ip);
         }
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "Failed to join multicast group %s", mcast_str);
@@ -976,7 +985,7 @@ esp_err_t aes67_rtp_stream_remove(aes67_rtp_engine_handle_t engine_handle,
         aes67_net_is_multicast(s->config.dest_ip)) {
         char mcast_str[16];
         aes67_net_u32_to_ip(s->config.dest_ip, mcast_str, sizeof(mcast_str));
-        aes67_net_leave_multicast(engine->rx_sock, mcast_str, NULL);
+        aes67_net_leave_multicast(engine->rx_sock, mcast_str, s->join_ip);
     }
 
     /* Close TX socket for source streams */
