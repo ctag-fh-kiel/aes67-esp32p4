@@ -1,4 +1,9 @@
 /*
+ * SPDX-FileCopyrightText: 2026 DatanoiseTV
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+/*
  * SDP (Session Description Protocol) parser and generator for AES67.
  *
  * Generates and parses SDP documents conforming to AES67 / RAVENNA
@@ -57,7 +62,7 @@ typedef struct {
     uint32_t mediaclk_offset;
 
     /* Stream direction for SDP attribute (a=sendonly / a=recvonly) */
-    bool is_source;             /* true = sendonly, false = recvonly */
+    bool is_source;             /* written as a=recvonly either way, like Dante and Merging */
 } aes67_sdp_t;
 
 /**

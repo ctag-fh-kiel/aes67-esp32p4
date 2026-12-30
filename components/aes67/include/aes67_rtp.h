@@ -1,4 +1,9 @@
 /*
+ * SPDX-FileCopyrightText: 2026 DatanoiseTV
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+/*
  * RTP audio streaming engine.
  *
  * Handles RTP packet construction, parsing, transmission and reception
@@ -119,6 +124,16 @@ esp_err_t aes67_rtp_stream_remove(aes67_rtp_engine_handle_t engine,
 /**
  * Get stream status.
  */
+/**
+ * @brief Take the RTP timestamp of the next aes67_rtp_engine_process_tx() call.
+ *
+ * A source takes its RTP timestamp from the first process_tx() call and
+ * counts on from there. When the application's media clock is re-aligned to
+ * PTP (after locking, or a PTP step), call this so the next packet starts
+ * from the timestamp passed with it.
+ */
+esp_err_t aes67_rtp_stream_resync_timestamp(aes67_rtp_stream_handle_t stream);
+
 esp_err_t aes67_rtp_stream_get_status(aes67_rtp_stream_handle_t stream,
                                       aes67_rtp_stream_status_t *status);
 
@@ -129,10 +144,52 @@ esp_err_t aes67_rtp_stream_get_status(aes67_rtp_stream_handle_t stream,
  * @param stream        Source stream handle
  * @param samples       Pointer to interleaved sample data
  * @param frame_count   Number of audio frames (one sample per channel = one frame)
- * @return ESP_OK on success
+ * @return ESP_OK on success; ESP_ERR_NO_MEM if it does not fit (nothing written)
  */
 esp_err_t aes67_rtp_source_write(aes67_rtp_stream_handle_t stream,
                                  const void *samples, uint32_t frame_count);
+
+/**
+ * Drop everything in a source stream's buffer (reader side; safe while the
+ * writer runs). For an application that re-aligns its stream after a stall:
+ * pause writing, discard, resync the timestamp (aes67_rtp_stream_resync_timestamp),
+ * then write again from a packet boundary.
+ *
+ * @param stream  Source stream handle
+ * @return ESP_OK, or ESP_ERR_INVALID_ARG if not a source
+ */
+esp_err_t aes67_rtp_source_discard(aes67_rtp_stream_handle_t stream);
+
+/**
+ * Feed one received RTP packet (RTP header + payload) into a sink stream,
+ * bypassing the engine's socket: for an application that takes RTP out of
+ * its Ethernet input path itself. Checks the payload type, counts lost
+ * packets, converts and writes into the sink's buffer (all or nothing).
+ * Call from one task only.
+ *
+ * @return ESP_OK, ESP_ERR_NO_MEM if the buffer is full, other errors for
+ *         packets that do not fit the stream
+ */
+esp_err_t aes67_rtp_sink_input(aes67_rtp_stream_handle_t stream, const uint8_t *pkt, size_t len);
+
+/**
+ * Send hook: if set, aes67_rtp_engine_process_tx() passes each finished RTP
+ * packet (header + payload) here instead of sending it on the socket, e.g.
+ * to build the frame and give it to the Ethernet driver directly.
+ *
+ * @param ctx   as given to aes67_rtp_engine_set_tx_hook()
+ * @param pkt   RTP packet, valid during the call
+ * @param dst   destination address and port (network order)
+ * @param dscp  DSCP of the stream (e.g. 46 = EF)
+ * @param ttl   multicast TTL of the stream
+ * @return ESP_OK if sent
+ */
+struct sockaddr_in;
+typedef esp_err_t (*aes67_rtp_tx_hook_t)(void *ctx, const uint8_t *pkt, size_t len,
+                                         const struct sockaddr_in *dst, uint8_t dscp, uint8_t ttl);
+
+/** Set (or clear with NULL) the send hook. Set it before sources send. */
+void aes67_rtp_engine_set_tx_hook(aes67_rtp_engine_handle_t handle, aes67_rtp_tx_hook_t hook, void *ctx);
 
 /**
  * Read audio samples from a sink stream's jitter buffer (called by audio driver).
@@ -156,6 +213,7 @@ esp_err_t aes67_rtp_engine_process_tx(aes67_rtp_engine_handle_t handle,
 /**
  * Get the stream buffer used for RTP RX -> playback decoupling.
  */
+#include "freertos/FreeRTOS.h"
 #include "freertos/stream_buffer.h"
 StreamBufferHandle_t aes67_rtp_engine_get_stream_buf(aes67_rtp_engine_handle_t handle);
 

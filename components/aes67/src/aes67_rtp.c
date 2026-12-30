@@ -1,4 +1,9 @@
 /*
+ * SPDX-FileCopyrightText: 2026 DatanoiseTV
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+/*
  * RTP audio streaming engine implementation.
  *
  * Manages source (TX) and sink (RX) streams with per-stream ring buffers.
@@ -52,6 +57,7 @@ struct aes67_rtp_stream {
     aes67_stream_dir_t direction;
     int tx_sock;
     struct sockaddr_in dest_addr;
+    char join_ip[16];           /* sinks: interface address of the multicast join, for the leave */
     uint16_t seq_num;
     uint32_t ssrc;
     uint32_t rtp_timestamp;     /* Running RTP timestamp, increments by samples_per_packet */
@@ -92,6 +98,10 @@ struct aes67_rtp_engine {
      * bypassing socket layer and its ~412us per-packet overhead. */
     struct udp_pcb *raw_pcb;
     int32_t *raw_sample_buf;  /* Pre-allocated conversion buffer */
+    /* Application send hook: if set, process_tx hands each packet to it
+     * instead of sendto() (e.g. straight to the Ethernet driver). */
+    aes67_rtp_tx_hook_t tx_hook;
+    void *tx_hook_ctx;
 };
 
 /* --- Ring buffer helpers --- */
@@ -230,10 +240,15 @@ static esp_err_t stream_alloc_buffers(struct aes67_rtp_stream *stream,
     /* Add 1 byte for ring buffer full/empty distinction */
     buf_size += 1;
 
-    /* Always use internal SRAM for jitter buffer -- PSRAM reads add
-     * latency that causes the 10% throughput loss in i2s_channel_write path */
-    uint32_t caps = MALLOC_CAP_INTERNAL;
+    /* Internal SRAM by default: PSRAM reads cost throughput in the
+     * component's own i2s_channel_write path. An application that moves
+     * audio in blocks (and needs its internal RAM for DMA and DSP) can put
+     * the rings in PSRAM with use_psram: ~9 KB per 8-channel stream. */
+    uint32_t caps = use_psram ? (MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) : MALLOC_CAP_INTERNAL;
     stream->ring.data = heap_caps_malloc(buf_size, caps);
+    if (!stream->ring.data && use_psram) {
+        stream->ring.data = heap_caps_malloc(buf_size, MALLOC_CAP_INTERNAL);
+    }
     if (!stream->ring.data) {
         ESP_LOGE(TAG, "Failed to allocate ring buffer (%lu bytes)", (unsigned long)buf_size);
         return ESP_ERR_NO_MEM;
@@ -629,10 +644,11 @@ esp_err_t aes67_rtp_engine_init(const aes67_net_config_t *net_config,
 
     /* Stream buffer: sized for practical worst-case, not theoretical max.
      * AES67 mandates max 8 channels, max 4ms packet time at 48kHz = 192 frames.
-     * 192 * 8ch * 4 bytes = 6144 per packet. Buffer 8 packets = 49152. */
-    uint32_t practical_max_pkt = 192 * CONFIG_AES67_MAX_CHANNELS_PER_STREAM * sizeof(int32_t);
-    uint32_t sbuf_size = practical_max_pkt * 8;
-    engine->audio_stream_buf = xStreamBufferCreate(sbuf_size, practical_max_pkt);
+     * 192 * 8ch * 4 bytes = 6144 per packet. Buffer 8 packets = 49152.
+     * Created on first aes67_rtp_engine_get_stream_buf(): applications that
+     * take audio from the stream rings directly never ask for it, and it would
+     * cost 48 KB of internal RAM plus a copy of every received packet. */
+    engine->audio_stream_buf = NULL;
 
     /* Raw lwIP UDP PCB disabled when Ethernet hook is active.
      * The hook intercepts RTP at L2 before lwIP, so the raw PCB would
@@ -659,9 +675,6 @@ esp_err_t aes67_rtp_engine_init(const aes67_net_config_t *net_config,
     engine->raw_sample_buf = NULL;
     ESP_LOGI(TAG, "Raw UDP PCB disabled (Ethernet hook handles RTP)");
 #endif
-    if (!engine->audio_stream_buf) {
-        ESP_LOGE(TAG, "Failed to create audio stream buffer");
-    }
 
     /* Create the RX socket only if raw PCB is not active.
      * Raw PCB already binds to the port, so socket bind would fail. */
@@ -693,7 +706,17 @@ esp_err_t aes67_rtp_engine_init(const aes67_net_config_t *net_config,
 
 StreamBufferHandle_t aes67_rtp_engine_get_stream_buf(aes67_rtp_engine_handle_t handle)
 {
-    return handle ? handle->audio_stream_buf : NULL;
+    if (!handle) {
+        return NULL;
+    }
+    if (!handle->audio_stream_buf) {
+        const uint32_t practical_max_pkt = 192 * CONFIG_AES67_MAX_CHANNELS_PER_STREAM * sizeof(int32_t);
+        handle->audio_stream_buf = xStreamBufferCreate(practical_max_pkt * 8, practical_max_pkt);
+        if (!handle->audio_stream_buf) {
+            ESP_LOGE(TAG, "Failed to create audio stream buffer");
+        }
+    }
+    return handle->audio_stream_buf;
 }
 
 void aes67_rtp_engine_set_notify_task(aes67_rtp_engine_handle_t handle,
@@ -896,12 +919,20 @@ esp_err_t aes67_rtp_stream_add(aes67_rtp_engine_handle_t engine_handle,
         char mcast_str[16];
         aes67_net_u32_to_ip(config->dest_ip, mcast_str, sizeof(mcast_str));
         /* Join via socket (for legacy RX task) */
-        err = aes67_net_join_multicast(engine->rx_sock, mcast_str, NULL);
+        /* on the audio interface only: with INADDR_ANY lwIP joins on every interface
+         * (a Wi-Fi network would then get the stream too). No address yet: any, as before */
+        uint32_t local_ip = 0;
+        if (aes67_net_get_local_ip(&local_ip) != ESP_OK) {
+            local_ip = 0;
+        }
+        aes67_net_u32_to_ip(local_ip, s->join_ip, sizeof(s->join_ip));
+        err = aes67_net_join_multicast(engine->rx_sock, mcast_str, s->join_ip);
         /* Also join via lwIP IGMP for the raw PCB path */
         if (engine->raw_pcb) {
             ip4_addr_t mcast_ip;
             mcast_ip.addr = config->dest_ip;
-            igmp_joingroup(IP4_ADDR_ANY4, &mcast_ip);
+            ip4_addr_t if_ip = { .addr = local_ip };
+            igmp_joingroup(&if_ip, &mcast_ip);
         }
         if (err != ESP_OK) {
             ESP_LOGW(TAG, "Failed to join multicast group %s", mcast_str);
@@ -954,7 +985,7 @@ esp_err_t aes67_rtp_stream_remove(aes67_rtp_engine_handle_t engine_handle,
         aes67_net_is_multicast(s->config.dest_ip)) {
         char mcast_str[16];
         aes67_net_u32_to_ip(s->config.dest_ip, mcast_str, sizeof(mcast_str));
-        aes67_net_leave_multicast(engine->rx_sock, mcast_str, NULL);
+        aes67_net_leave_multicast(engine->rx_sock, mcast_str, s->join_ip);
     }
 
     /* Close TX socket for source streams */
@@ -998,13 +1029,97 @@ esp_err_t aes67_rtp_source_write(aes67_rtp_stream_handle_t stream,
     /* Caller provides int32_t samples (left-justified). Store 4 bytes per
      * sample in the ring buffer regardless of the wire word_length. */
     uint32_t byte_count = frame_count * stream->config.channels * sizeof(int32_t);
-    uint32_t written = ringbuf_write(&stream->ring, (const uint8_t *)samples,
-                                     byte_count);
-    if (written < byte_count) {
+    /* All or nothing: a partial write could end inside a frame and shift
+     * every channel of all later packets. */
+    if (ringbuf_free(&stream->ring) < byte_count) {
         stream->status.status_flags |= AES67_RTP_STATUS_OVERFLOW;
         return ESP_ERR_NO_MEM;
     }
+    ringbuf_write(&stream->ring, (const uint8_t *)samples, byte_count);
+    return ESP_OK;
+}
 
+esp_err_t aes67_rtp_source_discard(aes67_rtp_stream_handle_t stream)
+{
+    if (!stream || stream->direction != AES67_STREAM_SOURCE) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    /* reader side: safe against a concurrent writer (it only moves read_pos) */
+    stream->ring.read_pos = stream->ring.write_pos;
+    return ESP_OK;
+}
+
+void aes67_rtp_engine_set_tx_hook(aes67_rtp_engine_handle_t handle, aes67_rtp_tx_hook_t hook, void *ctx)
+{
+    if (!handle) return;
+    handle->tx_hook_ctx = ctx;
+    handle->tx_hook = hook;
+}
+
+esp_err_t aes67_rtp_sink_input(aes67_rtp_stream_handle_t stream, const uint8_t *pkt, size_t len)
+{
+    /* one caller at a time (the application's receive path); the sample
+     * buffer is shared by all sinks */
+    #define SINK_INPUT_FRAMES 192                   /* 4 ms at 48 kHz */
+    static int32_t *sample_buf;                      /* on first use: only receivers pay */
+    if (!stream || stream->direction != AES67_STREAM_SINK || !stream->active) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    if (!sample_buf) {
+        sample_buf = heap_caps_malloc(CONFIG_AES67_MAX_CHANNELS_PER_STREAM * SINK_INPUT_FRAMES * sizeof(int32_t),
+                                      MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (!sample_buf) return ESP_ERR_NO_MEM;
+    }
+    aes67_rtp_header_t hdr;
+    if (len < AES67_RTP_HEADER_SIZE || !rtp_parse_header(pkt, len, &hdr)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (hdr.pt != stream->config.payload_type) {
+        stream->status.status_flags |= AES67_RTP_STATUS_PT_ERROR;
+        return ESP_ERR_INVALID_ARG;
+    }
+    if (stream->status.packets_received > 0) {
+        const uint16_t expected = stream->status.last_seq + 1;
+        if (hdr.seq != expected) {
+            const int16_t diff = (int16_t)(hdr.seq - expected);
+            if (diff > 0) stream->status.packets_lost += diff;
+            stream->status.seq_errors++;
+            stream->status.status_flags |= AES67_RTP_STATUS_SEQ_ERROR;
+        }
+    }
+    stream->ssrc = hdr.ssrc;
+    stream->status.last_seq = hdr.seq;
+    stream->status.last_rtp_timestamp = hdr.timestamp;
+    stream->status.status_flags |= AES67_RTP_STATUS_RECEIVING;
+
+    const int64_t now_us = esp_timer_get_time();
+    if (stream->last_rx_time_us > 0) {
+        const int64_t expected_us = (int64_t)stream->samples_per_packet * 1000000LL / stream->config.sample_rate;
+        int32_t dev = (int32_t)(now_us - stream->last_rx_time_us - expected_us);
+        if (dev < 0) dev = -dev;
+        stream->jitter_us += (dev - stream->jitter_us) / 16;
+        stream->status.jitter_us = stream->jitter_us;
+    }
+    stream->last_rx_time_us = now_us;
+
+    const uint8_t channels = stream->config.channels;
+    const uint32_t frame_bytes = (uint32_t)channels * stream->config.word_length;
+    const uint32_t payload_len = (uint32_t)len - AES67_RTP_HEADER_SIZE;
+    if (frame_bytes == 0 || payload_len < frame_bytes) {
+        return ESP_ERR_INVALID_SIZE;
+    }
+    uint32_t frames = payload_len / frame_bytes;
+    const uint32_t max_frames = CONFIG_AES67_MAX_CHANNELS_PER_STREAM * SINK_INPUT_FRAMES / channels;
+    if (frames > max_frames) frames = max_frames;
+    stream->convert_from_net(pkt + AES67_RTP_HEADER_SIZE, sample_buf, frames, channels);
+
+    const uint32_t bytes = frames * channels * sizeof(int32_t);
+    stream->status.packets_received++;
+    if (ringbuf_free(&stream->ring) < bytes) {      /* all or nothing, like the source side */
+        stream->status.status_flags |= AES67_RTP_STATUS_OVERFLOW;
+        return ESP_ERR_NO_MEM;
+    }
+    ringbuf_write(&stream->ring, (const uint8_t *)sample_buf, bytes);
     return ESP_OK;
 }
 
@@ -1056,6 +1171,16 @@ uint32_t aes67_rtp_sink_available(aes67_rtp_stream_handle_t stream)
     return frame_bytes > 0 ? bytes / frame_bytes : 0;
 }
 
+esp_err_t aes67_rtp_stream_resync_timestamp(aes67_rtp_stream_handle_t stream)
+{
+    struct aes67_rtp_stream *s = stream;
+    if (!s || s->direction != AES67_STREAM_SOURCE) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    s->timestamp_initialized = false;    /* next process_tx() takes its timestamp */
+    return ESP_OK;
+}
+
 esp_err_t aes67_rtp_engine_process_tx(aes67_rtp_engine_handle_t handle,
                                       uint32_t rtp_timestamp)
 {
@@ -1078,21 +1203,24 @@ esp_err_t aes67_rtp_engine_process_tx(aes67_rtp_engine_handle_t handle,
          * increment sequentially. The receiver validates that each
          * packet's timestamp = prev_timestamp + prev_sample_count.
          * (RAVENNA RTP_audio_stream.c line 647) */
-        if (!s->timestamp_initialized) {
-            s->rtp_timestamp = rtp_timestamp;
-            s->timestamp_initialized = true;
-        }
-
         /* Ring buffer stores int32_t samples (4 bytes each, native endian).
          * Read them into a temp area, then convert to packed network order. */
         uint32_t samples_total = s->samples_per_packet * s->config.channels;
         uint32_t needed_bytes = samples_total * sizeof(int32_t);
 
-        /* Check if we have enough data in the ring buffer */
+        /* Check if we have enough data in the ring buffer. No packet: the
+         * next one takes its timestamp from the caller again, so a gap
+         * stays a gap instead of shifting all later timestamps. */
         uint32_t avail = ringbuf_available(&s->ring);
         if (avail < needed_bytes) {
             s->status.status_flags |= AES67_RTP_STATUS_UNDERFLOW;
+            s->timestamp_initialized = false;
             continue;
+        }
+
+        if (!s->timestamp_initialized) {
+            s->rtp_timestamp = rtp_timestamp;
+            s->timestamp_initialized = true;
         }
 
         uint8_t *pkt = s->tx_packet_buf;
@@ -1126,6 +1254,7 @@ esp_err_t aes67_rtp_engine_process_tx(aes67_rtp_engine_handle_t handle,
                                                batch_bytes);
             if (read_bytes < batch_bytes) {
                 s->status.status_flags |= AES67_RTP_STATUS_UNDERFLOW;
+                s->timestamp_initialized = false;
                 break;
             }
 
@@ -1147,12 +1276,29 @@ esp_err_t aes67_rtp_engine_process_tx(aes67_rtp_engine_handle_t handle,
 
         /* Send the packet */
         uint32_t pkt_size = AES67_RTP_HEADER_SIZE + s->packet_payload_size;
-        ssize_t sent = sendto(s->tx_sock, pkt, pkt_size, 0,
-                              (struct sockaddr *)&s->dest_addr,
-                              sizeof(s->dest_addr));
+        ssize_t sent;
+        if (engine->tx_hook) {
+            sent = engine->tx_hook(engine->tx_hook_ctx, pkt, pkt_size, &s->dest_addr,
+                                   s->config.dscp, s->config.ttl) == ESP_OK ? (ssize_t)pkt_size : -1;
+            if (sent < 0) errno = EIO;
+        } else {
+            sent = sendto(s->tx_sock, pkt, pkt_size, 0,
+                          (struct sockaddr *)&s->dest_addr,
+                          sizeof(s->dest_addr));
+        }
         if (sent < 0) {
-            ESP_LOGW(TAG, "sendto failed for stream [%d]: %d (%s)",
-                     i, errno, strerror(errno));
+            /* at most one line per second: a console line takes longer
+             * than a packet period and would stall this path further */
+            static int64_t last_log;
+            static uint32_t fails;
+            fails++;
+            const int64_t now = esp_timer_get_time();
+            if (now - last_log >= 1000000) {
+                ESP_LOGW(TAG, "sendto failed for stream [%d]: %d (%s), %lu since last report",
+                         i, errno, strerror(errno), (unsigned long)fails);
+                last_log = now;
+                fails = 0;
+            }
         } else {
             s->status.packets_sent++;
             s->status.last_rtp_timestamp = rtp_timestamp;

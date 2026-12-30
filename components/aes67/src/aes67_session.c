@@ -1,4 +1,9 @@
 /*
+ * SPDX-FileCopyrightText: 2026 DatanoiseTV
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+/*
  * AES67 session manager implementation.
  *
  * Manages the lifecycle of source and sink streams, including SDP
@@ -67,6 +72,48 @@ static uint32_t generate_ssrc(uint8_t stream_id)
     return hash;
 }
 
+/* SDP origin (RFC 4566 o=): receivers such as Dante cache a session by
+ * id + origin address and only take it again when the version changes. A
+ * counter from 1 gave every boot the same ids, so a renamed or re-addressed
+ * stream looked like the old one. Instead:
+ *   id      = hash of MAC, slot and name: the same stream keeps its id across
+ *             restarts, another name gets another id;
+ *   version = hash of the SDP text with version 0: changes whenever the
+ *             content does (name, address, reference clock), stable otherwise. */
+static uint32_t fnv1a(uint32_t h, const void *data, size_t n)
+{
+    const uint8_t *p = data;
+    for (size_t i = 0; i < n; i++) {
+        h ^= p[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static uint32_t positive31(uint32_t h)
+{
+    h &= 0x7FFFFFFFu;               /* some parsers read o= numbers as signed */
+    return h ? h : 1;
+}
+
+static uint32_t sdp_session_id(uint8_t slot, const char *name)
+{
+    uint8_t mac[6] = { 0 };
+    aes67_net_get_local_mac(mac);
+    uint32_t h = fnv1a(2166136261u, mac, sizeof(mac));
+    h = fnv1a(h, &slot, 1);
+    return positive31(fnv1a(h, name, strlen(name)));
+}
+
+/* buf: scratch for the SDP text. In place, no copy: the clock task that adds
+ * and refreshes sources has little stack to spare. */
+static uint32_t sdp_content_version(aes67_sdp_t *sdp, char *buf, size_t cap)
+{
+    sdp->session_version = 0;
+    const int n = aes67_sdp_generate(sdp, buf, cap);
+    return positive31(n > 0 ? fnv1a(2166136261u, buf, (size_t)n) : 1);
+}
+
 esp_err_t aes67_session_init(aes67_rtp_engine_handle_t rtp,
                              aes67_ptp_handle_t ptp,
                              aes67_sap_handle_t sap,
@@ -108,6 +155,69 @@ esp_err_t aes67_session_init(aes67_rtp_engine_handle_t rtp,
 
     *handle = mgr;
     ESP_LOGI(TAG, "session manager initialized");
+    return ESP_OK;
+}
+
+/* Reference clock for a source's SDP: the grandmaster's identity as soon as
+ * one is known (we follow it, or we are it), "traceable" only before that.
+ * Receivers such as Dante Controller match it against their own PTP leader. */
+static void set_refclk(struct aes67_session_mgr *mgr, aes67_sdp_t *sdp)
+{
+    aes67_ptp_status_t st;
+    sdp->ptp_traceable = true;
+    if (mgr->ptp && aes67_ptp_get_status(mgr->ptp, &st) == ESP_OK &&
+        st.lock_state != AES67_PTP_UNLOCKED) {
+        for (int i = 0; i < 8; i++) {
+            if (st.grandmaster_id[i]) {
+                memcpy(sdp->ptp_grandmaster_id, st.grandmaster_id, 8);
+                sdp->ptp_traceable = false;
+                break;
+            }
+        }
+    }
+}
+
+esp_err_t aes67_session_refresh_refclk(aes67_session_handle_t handle)
+{
+    struct aes67_session_mgr *mgr = handle;
+    if (!mgr) return ESP_ERR_INVALID_ARG;
+    /* static, under mgr->lock: callers (e.g. a small clock task) need not
+     * have room for two SDP texts on their stack */
+    static aes67_sdp_t sdp;
+    static char text[AES67_SDP_MAX_LEN], old[AES67_SDP_MAX_LEN];
+    xSemaphoreTake(mgr->lock, portMAX_DELAY);
+    for (int i = 0; i < CONFIG_AES67_MAX_SOURCES; i++) {
+        aes67_source_t *src = &mgr->sources[i];
+        if (!src->enabled) continue;
+        sdp = src->sdp;
+        set_refclk(mgr, &sdp);
+        if (sdp.ptp_traceable == src->sdp.ptp_traceable &&
+            !memcmp(sdp.ptp_grandmaster_id, src->sdp.ptp_grandmaster_id, 8)) {
+            continue;                                   /* unchanged */
+        }
+        sdp.session_version = sdp_content_version(&sdp, text, sizeof(text));
+        int len = aes67_sdp_generate(&sdp, text, sizeof(text));
+        if (len < 0) continue;
+        uint32_t local_ip = 0;
+        aes67_net_get_local_ip(&local_ip);
+        if (mgr->config.sap_enabled && mgr->sap) {
+            /* RFC 2974: a changed announcement is a new message (new hash) */
+            if (aes67_sdp_generate(&src->sdp, old, sizeof(old)) > 0) {
+                aes67_sap_delete(mgr->sap, src->sap_msg_id, local_ip, old);
+            }
+            uint16_t crc = 0xFFFF;
+            for (int k = 0; k < len; k++) {
+                crc ^= (uint8_t)text[k];
+                for (int b = 0; b < 8; b++) crc = (crc & 1) ? (crc >> 1) ^ 0xA001 : crc >> 1;
+            }
+            src->sap_msg_id = crc;
+            aes67_sap_announce(mgr->sap, crc, local_ip, text);
+        }
+        src->sdp = sdp;
+        ESP_LOGI(TAG, "source '%s': reference clock now %s", src->name,
+                 sdp.ptp_traceable ? "traceable" : "the grandmaster");
+    }
+    xSemaphoreGive(mgr->lock);
     return ESP_OK;
 }
 
@@ -194,8 +304,7 @@ esp_err_t aes67_session_add_source(aes67_session_handle_t handle,
     aes67_net_get_local_ip(&local_ip);
 
     strncpy(sdp.origin_username, "-", sizeof(sdp.origin_username) - 1);
-    sdp.session_id = mgr->session_id_counter++;
-    sdp.session_version = 1;
+    sdp.session_id = sdp_session_id((uint8_t)slot, name);
     sdp.origin_ip = local_ip;
 
     strncpy(sdp.session_name, name, sizeof(sdp.session_name) - 1);
@@ -218,19 +327,9 @@ esp_err_t aes67_session_add_source(aes67_session_handle_t handle,
     sdp.ptp_traceable = true;
     sdp.ptp_domain = mgr->config.ptp.domain;
 
-    aes67_ptp_status_t ptp_status;
-    if (aes67_ptp_get_status(mgr->ptp, &ptp_status) == ESP_OK &&
-        ptp_status.lock_state == AES67_PTP_LOCKED) {
-        /* If we have a locked GM, include its identity */
-        bool gm_valid = false;
-        for (int i = 0; i < 8; i++) {
-            if (ptp_status.grandmaster_id[i] != 0) { gm_valid = true; break; }
-        }
-        if (gm_valid) {
-            memcpy(sdp.ptp_grandmaster_id, ptp_status.grandmaster_id, 8);
-            sdp.ptp_traceable = true;
-        }
-    }
+    /* the GM we follow (or are), if known: aes67_session_refresh_refclk()
+     * keeps it current afterwards */
+    set_refclk(mgr, &sdp);
 
     /* Media clock offset */
     sdp.has_mediaclk = true;
@@ -238,6 +337,7 @@ esp_err_t aes67_session_add_source(aes67_session_handle_t handle,
 
     /* Generate SDP text into a temporary buffer */
     char sdp_text[AES67_SDP_MAX_LEN];
+    sdp.session_version = sdp_content_version(&sdp, sdp_text, sizeof(sdp_text));
     int sdp_len = aes67_sdp_generate(&sdp, sdp_text, sizeof(sdp_text));
     if (sdp_len < 0) {
         xSemaphoreGive(mgr->lock);
